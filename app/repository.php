@@ -18,13 +18,35 @@ function query(PDO $db, string $sql, array $params = []): PDOStatement
 function lookups(PDO $db): array
 {
     $result = [];
-    foreach (RELATIONS as $key => [$table, $name]) {
+    foreach (['categories', 'projects'] as $key) {
+        [$table, $name] = RELATIONS[$key];
         $count = $key === 'projects' ? ', (SELECT COUNT(*) FROM ProjekteArtikel pa WHERE pa.ProjektID=m.ID) AS article_count' : '';
         $result[$key] = query($db, "SELECT m.ID, m.`$name` AS label,COUNT(*) OVER (PARTITION BY m.`$name`) AS name_count$count FROM `$table` m ORDER BY m.`$name`, m.ID")->fetchAll();
     }
     $result['journals'] = query($db, 'SELECT * FROM Journale ORDER BY Titel, ID')->fetchAll();
     return $result;
 }
+
+function project_summary(PDO $db, int $id): ?array
+{
+    $project = query($db, 'SELECT p.ID, p.Projekt AS label,
+        (SELECT COUNT(*) FROM ProjekteArtikel pa WHERE pa.ProjektID=p.ID) AS article_count
+        FROM Projekte p WHERE p.ID=?', [$id])->fetch();
+    return $project ?: null;
+}
+
+function author_suggestions(PDO $db, string $search): array
+{
+    $pattern = '%' . str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $search) . '%';
+    $rows = query($db, "SELECT a.ID, a.Name AS label,
+        EXISTS (SELECT 1 FROM Autoren other WHERE other.Name=a.Name AND other.ID<>a.ID) AS ambiguous
+        FROM Autoren a WHERE a.Name<>'' AND a.Name LIKE ? ESCAPE '!'
+        ORDER BY a.Name,a.ID LIMIT 21", [$pattern])->fetchAll();
+    $more = count($rows) > 20;
+    if ($more) array_pop($rows);
+    return ['authors' => $rows, 'more' => $more];
+}
+
 function article_list(PDO $db, string $search, ?int $project, bool $withoutProject = false, bool $withoutAttachments = false, bool $notCopied = false): array
 {
     $where = []; $params = [];
@@ -37,17 +59,17 @@ function article_list(PDO $db, string $search, ?int $project, bool $withoutProje
     elseif ($project !== null) { $where[] = 'EXISTS (SELECT 1 FROM ProjekteArtikel pa WHERE pa.ArtikelID=a.ID AND pa.ProjektID=?)'; $params[] = $project; }
     if ($withoutAttachments) { $where[] = 'NOT EXISTS (SELECT 1 FROM Anhaenge an WHERE an.ArtikelID=a.ID)'; }
     if ($notCopied) { $where[] = 'COALESCE(a.Kopiert+0,0)=0'; }
-    return query($db, 'SELECT a.ID,a.Titel,a.Jahrgang FROM Artikel a' . ($where ? ' WHERE ' . implode(' AND ', $where) : '') . ' ORDER BY a.Titel,a.ID', $params)->fetchAll();
+    return query($db, 'SELECT a.ID,a.Titel FROM Artikel a' . ($where ? ' WHERE ' . implode(' AND ', $where) : '') . ' ORDER BY a.Titel,a.ID', $params)->fetchAll();
 }
-function load_article(PDO $db, int $id): ?array
+function load_article(PDO $db, int $id, bool $includeAuthorAmbiguity = false): ?array
 {
-    $rows = query($db, 'SELECT ID,' . implode(',', ARTICLE_FIELDS) . ',Kopiert+0 AS Kopiert FROM Artikel WHERE ID=?', [$id])->fetchAll();
-    if (count($rows) > 1) throw new RuntimeException('Die Artikel-ID ist nicht eindeutig. Bitte den Datenbestand prüfen lassen.');
-    if (!$rows) return null;
-    $article = $rows[0];
+    $article = query($db, 'SELECT ID,' . implode(',', ARTICLE_FIELDS) . ',Kopiert+0 AS Kopiert FROM Artikel WHERE ID=?', [$id])->fetch();
+    if (!$article) return null;
     foreach (RELATIONS as $key => [$table, $name, $link, $fk]) {
         $order = $key === 'authors' ? 'l.Position' : "m.`$name`,m.ID";
-        $article[$key] = query($db, "SELECT m.ID,m.`$name` AS label FROM `$link` l JOIN `$table` m ON m.ID=l.`$fk` WHERE l.ArtikelID=? ORDER BY $order", [$id])->fetchAll();
+        $extra = $includeAuthorAmbiguity && $key === 'authors'
+            ? ', EXISTS (SELECT 1 FROM Autoren other WHERE other.Name=m.Name AND other.ID<>m.ID) AS ambiguous' : '';
+        $article[$key] = query($db, "SELECT m.ID,m.`$name` AS label$extra FROM `$link` l JOIN `$table` m ON m.ID=l.`$fk` WHERE l.ArtikelID=? ORDER BY $order", [$id])->fetchAll();
     }
     $article['attachments'] = article_attachments($db,$id);
     $article['version'] = article_version($article);
@@ -119,8 +141,8 @@ function validate_article(array $input): array
             if (!is_scalar($value)) throw new InvalidArgumentException('Ungültige Zuordnung.');
             $name=trim((string)$value); if($name==='')continue;
             $originalId=signed_id($originalIds[$i]??null);
-            // Datalist choices identify people sharing the same displayed name.
-            if (preg_match('/^(.*?) \\[ID: (-?\\d+)\\]$/u', $name, $choice)) {
+            // Older forms can include the ID in the label.
+            if ($originalId === null && preg_match('/^(.*?) \\[ID: (-?\\d+)\\]$/u', $name, $choice)) {
                 $name = $choice[1];
                 $originalId = signed_id($choice[2]);
                 if ($originalId === null) throw new InvalidArgumentException('Ungültige Zuordnungs-ID.');
@@ -135,6 +157,69 @@ function validate_article(array $input): array
     }
     return $result;
 }
+
+function save_article_relations(PDO $db, int $articleId, string $key, array $requested, array $current): void
+{
+    [$table, $name, $link, $fk] = RELATIONS[$key];
+    $ordered = $key === 'authors';
+    $currentLabels = array_column($current, 'label', 'ID');
+    $resolvedIds = [];
+    foreach ($requested as $relation) {
+        $label = $relation['label'];
+        $id = $relation['ID'];
+        if ($id !== null && ($currentLabels[$id] ?? null) === $label) {
+            $resolvedIds[$id] = $id;
+            continue;
+        }
+        $matches = $id !== null
+            ? query($db, "SELECT ID FROM `$table` WHERE ID=? AND `$name`=? FOR SHARE", [$id, $label])->fetchAll()
+            : query($db, "SELECT ID FROM `$table` WHERE `$name`=? ORDER BY ID LIMIT 2 FOR SHARE", [$label])->fetchAll();
+        if ($id !== null && !$matches) throw new InvalidArgumentException('Eine ausgewählte Zuordnung wurde geändert oder gelöscht. Bitte neu auswählen.');
+        if (count($matches) > 1) throw new InvalidArgumentException('Der Name „'.$label.'“ ist mehrfach vorhanden. Bitte den passenden Eintrag mit ID aus den Vorschlägen auswählen.');
+        $masterId = $matches[0]['ID'] ?? null;
+        if ($masterId === null) {
+            query($db, "INSERT INTO `$table` (`$name`) VALUES (?)", [$label]);
+            $masterId = $db->lastInsertId();
+        }
+        $resolvedIds[(int)$masterId] = (int)$masterId;
+    }
+    $currentIds = array_keys($currentLabels);
+    $resolvedIds = array_values($resolvedIds);
+    if (!$ordered) {
+        sort($currentIds, SORT_NUMERIC);
+        sort($resolvedIds, SORT_NUMERIC);
+    }
+    if ($currentIds === $resolvedIds) return;
+
+    if ($currentIds) query($db, "DELETE FROM `$link` WHERE ArtikelID=?", [$articleId]);
+    if (!$resolvedIds) return;
+
+    $columns = $ordered ? "`$fk`,ArtikelID,Position" : "`$fk`,ArtikelID";
+    $values = implode(',', array_fill(0, count($resolvedIds), $ordered ? '(?,?,?)' : '(?,?)'));
+    $params = [];
+    foreach ($resolvedIds as $offset => $masterId) {
+        array_push($params, $masterId, $articleId);
+        if ($ordered) $params[] = $offset + 1;
+    }
+    query($db, "INSERT INTO `$link` ($columns) VALUES $values", $params);
+}
+
+function write_transaction(PDO $db, callable $operation): mixed
+{
+    if (query($db, "SELECT GET_LOCK('literatur.frontend.write',10)")->fetchColumn() != 1) throw new RuntimeException('Ein anderer Speichervorgang läuft. Bitte erneut versuchen.');
+    try {
+        $db->beginTransaction();
+        $result = $operation();
+        $db->commit();
+        return $result;
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) $db->rollBack();
+        throw $e;
+    } finally {
+        query($db, "SELECT RELEASE_LOCK('literatur.frontend.write')");
+    }
+}
+
 function save_article(PDO $db, array $input, ?int $id, array $uploads = []): int
 {
     $data = validate_article($input);
@@ -144,9 +229,7 @@ function save_article(PDO $db, array $input, ?int $id, array $uploads = []): int
     $removeIds=[];
     foreach($removals as $raw){$remove=signed_id($raw);if($remove===null || $remove<1)throw new InvalidArgumentException('Ungültige Anhangs-ID.');$removeIds[$remove]=$remove;}
     if($id===null && $removeIds)throw new InvalidArgumentException('Ein neuer Artikel besitzt noch keine Anhänge.');
-    if (query($db, "SELECT GET_LOCK('literatur.frontend.write',10)")->fetchColumn() != 1) throw new RuntimeException('Ein anderer Speichervorgang läuft. Bitte erneut versuchen.');
-    try {
-        $db->beginTransaction();
+    return write_transaction($db, function () use ($db, $data, $input, $id, $removeIds, $uploads): int {
         if ($data['JournalID'] !== null) {
             $journal=query($db,'SELECT * FROM Journale WHERE ID=? FOR UPDATE',[$data['JournalID']])->fetch();
             if(!$journal)throw new InvalidArgumentException('Bitte ein vorhandenes Journal auswählen.');
@@ -165,6 +248,7 @@ function save_article(PDO $db, array $input, ?int $id, array $uploads = []): int
             query($db,'INSERT INTO Journale (Titel,ISSN,Verlag,Impact,URL) VALUES (?,?,?,?,?)',[$j['Titel'],$j['ISSN'],$j['Verlag'],$j['Impact'],$j['URL']]);
             $data['JournalID']=(int)$db->lastInsertId();
         }
+        $current = [];
         if ($id !== null) {
             query($db, 'SELECT ID FROM Artikel WHERE ID=? FOR UPDATE', [$id])->fetchAll();
             $current = load_article($db, $id);
@@ -176,72 +260,41 @@ function save_article(PDO $db, array $input, ?int $id, array $uploads = []): int
             query($db, 'INSERT INTO Artikel (' . implode(',', ARTICLE_FIELDS) . ') VALUES (' . implode(',', array_fill(0, count(ARTICLE_FIELDS), '?')) . ')', array_map(fn($f)=>$data[$f], ARTICLE_FIELDS));
             $id = (int)$db->lastInsertId();
         }
-        foreach (RELATIONS as $key=>[$table,$name,$link,$fk]) {
-            query($db, "DELETE FROM `$link` WHERE ArtikelID=?", [$id]);
-            $linkedIds=[];
-            foreach ($data[$key] as $relation) {
-                $label=$relation['label'];
-                $matches = $relation['ID']!==null ? query($db,"SELECT ID FROM `$table` WHERE ID=? AND `$name`=? FOR SHARE",[$relation['ID'],$label])->fetchAll() : query($db, "SELECT ID FROM `$table` WHERE `$name`=? ORDER BY ID LIMIT 2 FOR SHARE", [$label])->fetchAll();
-                if ($relation['ID'] !== null && !$matches) throw new InvalidArgumentException('Eine ausgewählte Zuordnung wurde geändert oder gelöscht. Bitte neu auswählen.');
-                if (count($matches) > 1) throw new InvalidArgumentException('Der Name „'.$label.'“ ist mehrfach vorhanden. Bitte den passenden Eintrag mit ID aus den Vorschlägen auswählen.');
-                $masterId = $matches[0]['ID'] ?? null;
-                if ($masterId === null) {
-                    query($db, "INSERT INTO `$table` (`$name`) VALUES (?)", [$label]);
-                    $masterId = (int)$db->lastInsertId();
-                }
-                if(isset($linkedIds[$masterId]))continue;
-                $linkedIds[$masterId]=true;
-                if ($key === 'authors') query($db, "INSERT INTO `$link` (`$fk`,ArtikelID,Position) VALUES (?,?,?)", [$masterId,$id,count($linkedIds)]);
-                else query($db, "INSERT INTO `$link` (`$fk`,ArtikelID) VALUES (?,?)", [$masterId,$id]);
-            }
+        foreach (RELATIONS as $key => $_) {
+            save_article_relations($db, $id, $key, $data[$key], $current[$key] ?? []);
         }
         foreach($removeIds as $remove) {
-            if(query($db,'SELECT ID FROM Anhaenge WHERE ID=? AND ArtikelID=? FOR UPDATE',[$remove,$id])->fetchColumn()===false)throw new InvalidArgumentException('Ein ausgewählter Anhang gehört nicht zu diesem Artikel oder wurde gelöscht.');
-            query($db,'DELETE FROM Anhaenge WHERE ID=? AND ArtikelID=?',[$remove,$id]);
+            if(query($db,'DELETE FROM Anhaenge WHERE ID=? AND ArtikelID=?',[$remove,$id])->rowCount()===0)throw new InvalidArgumentException('Ein ausgewählter Anhang gehört nicht zu diesem Artikel oder wurde gelöscht.');
         }
-        $position=(int)query($db,'SELECT COALESCE(MAX(Position),0) FROM Anhaenge WHERE ArtikelID=?',[$id])->fetchColumn();
-        foreach($uploads as $upload)insert_attachment($db,$id,$upload,++$position);
-        $db->commit();
+        if ($uploads) {
+            $position=(int)query($db,'SELECT COALESCE(MAX(Position),0) FROM Anhaenge WHERE ArtikelID=?',[$id])->fetchColumn();
+            foreach($uploads as $upload)insert_attachment($db,$id,$upload,++$position);
+        }
         return $id;
-    } catch (Throwable $e) {
-        if ($db->inTransaction()) $db->rollBack();
-        throw $e;
-    } finally { query($db, "SELECT RELEASE_LOCK('literatur.frontend.write')"); }
+    });
 }
 
 function delete_article(PDO $db, int $id, string $version): void
 {
-    if (query($db, "SELECT GET_LOCK('literatur.frontend.write',10)")->fetchColumn() != 1) throw new RuntimeException('Ein anderer Speichervorgang läuft. Bitte erneut versuchen.');
-    try {
-        $db->beginTransaction();
+    write_transaction($db, function () use ($db, $id, $version): void {
         query($db, 'SELECT ID FROM Artikel WHERE ID=? FOR UPDATE', [$id])->fetchAll();
         $current = load_article($db, $id);
         if (!$current) throw new RuntimeException('Der Artikel wurde nicht gefunden.');
         if (!hash_equals($current['version'], $version)) throw new RuntimeException('Der Artikel wurde zwischenzeitlich geändert. Bitte neu laden und vor dem Löschen prüfen.');
         // Fremdschlüssel entfernen Anhänge und Artikelzuordnungen mit dem Artikel.
         query($db, 'DELETE FROM Artikel WHERE ID=?', [$id]);
-        $db->commit();
-    } catch (Throwable $e) {
-        if ($db->inTransaction()) $db->rollBack();
-        throw $e;
-    } finally { query($db, "SELECT RELEASE_LOCK('literatur.frontend.write')"); }
+    });
 }
 
 function delete_empty_project(PDO $db, int $id, string $name): void
 {
-    if (query($db, "SELECT GET_LOCK('literatur.frontend.write',10)")->fetchColumn() != 1) throw new RuntimeException('Ein anderer Speichervorgang läuft. Bitte erneut versuchen.');
-    try {
-        $db->beginTransaction();
+    write_transaction($db, function () use ($db, $id, $name): void {
         $current = query($db, 'SELECT Projekt FROM Projekte WHERE ID=? FOR UPDATE', [$id])->fetchColumn();
         if ($current === false) throw new RuntimeException('Das Projekt wurde nicht gefunden.');
         if (!hash_equals($name, (string)$current)) throw new RuntimeException('Das Projekt wurde zwischenzeitlich geändert. Bitte das Löschen erneut bestätigen.');
         if (query($db, 'SELECT 1 FROM ProjekteArtikel WHERE ProjektID=? LIMIT 1', [$id])->fetchColumn() !== false) throw new RuntimeException('Das Projekt enthält Artikel und kann nicht gelöscht werden.');
         query($db, 'DELETE FROM Projekte WHERE ID=?', [$id]);
-        $db->commit();
-    } catch (Throwable $e) {
-        if ($db->inTransaction()) $db->rollBack();
-        throw $e;
-    } finally { query($db, "SELECT RELEASE_LOCK('literatur.frontend.write')"); }
+    });
 }
 
 function citation(array $article, array $journals): string

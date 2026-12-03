@@ -381,6 +381,36 @@ p {
     min-width: 0
 }
 
+[data-relation="authors"] {
+    min-width: 0
+}
+
+.author-control {
+    flex: 1;
+    min-width: 0
+}
+
+.author-id {
+    display: block;
+    padding: 2px 7px;
+    color: var(--muted);
+    font-size: 11px
+}
+
+#author-dialog {
+    width: min(420px, 90vw);
+    padding: 18px;
+    color: var(--ink)
+}
+
+#author-dialog h3 {
+    margin-bottom: 12px
+}
+
+#author-dialog select {
+    appearance: auto
+}
+
 .remove-row {
     color: #8c9991;
     border: 0;
@@ -519,10 +549,6 @@ select::picker(select) { font-size: 14px; }
     gap: 7px
 }
 
-.search-row input {
-    font-size: 12px
-}
-
 .search-row .button {
     padding: 7px 10px;
     font-size: 12px
@@ -554,14 +580,6 @@ select::picker(select) { font-size: 14px; }
     color: var(--muted);
     margin: -4px 0 13px;
     line-height: 1.5
-}
-
-.journal-panel .relation-rows {
-    max-height: 90px
-}
-
-.journal-panel .relation-row {
-    max-width: 70%
 }
 
 .record-bar {
@@ -766,10 +784,6 @@ select::picker(select) { font-size: 14px; }
         display: none
     }
 
-    .journal-panel .relation-row {
-        max-width: 100%
-    }
-
     .article-panel {
         min-height: 0
     }
@@ -880,6 +894,10 @@ select::picker(select) { font-size: 14px; }
     gap: 8px;
     max-height: 290px;
     overflow: auto
+}
+
+#article-attachments {
+    display: contents
 }
 
 .attachment-list .file-card {
